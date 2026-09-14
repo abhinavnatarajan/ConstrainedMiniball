@@ -48,7 +48,7 @@
 
 namespace cmb::test {
 
-using Eigen::NoChange, Eigen::all, Eigen::MatrixXd, Eigen::VectorXd;
+using Eigen::NoChange, Eigen::indexing::all, Eigen::MatrixXd, Eigen::VectorXd;
 
 template <typename T>
 auto approx_equal(const T& a, const T& b, const T& rel_tol, const T& abs_tol) -> bool {

@@ -24,7 +24,7 @@ auto main(int /*argc*/, char* /*argv*/[]) -> int {
 		 << '\n';
 
 	auto&& [centre1, sq_radius1, success1] =
-		cmb::miniball<cmb::SolutionPrecision::EXACT>(X(Eigen::all, {1, 2}));
+		cmb::miniball<cmb::SolutionPrecision::EXACT>(X(Eigen::indexing::all, {1, 2}));
 	// cerr << "Centre of the bounding sphere of the diameter line: " << centre1.template
 	// cast<double>().transpose() << '\n';
 	cerr << "Squared radius of the bounding sphere of the diameter line: "

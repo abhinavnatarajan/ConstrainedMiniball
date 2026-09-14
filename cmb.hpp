@@ -141,10 +141,10 @@ class ConstrainedMiniballSolver {
 		if (m_boundary_points.size() == 0) {
 			m_rhs = m_b;
 		} else {
-			m_rhs.topRows(m_A.rows()) = m_b - m_A * m_points(Eigen::all, m_boundary_points[0]);
+			m_rhs.topRows(m_A.rows()) = m_b - m_A * m_points(Eigen::indexing::all, m_boundary_points[0]);
 			if (num_point_constraints > 0) {
 				// temp = X^T
-				auto&& temp = m_points(Eigen::all, m_boundary_points).transpose();
+				auto&& temp = m_points(Eigen::indexing::all, m_boundary_points).transpose();
 				m_lhs.bottomRows(num_point_constraints) =
 					// [x_i - x_0]^T_{i > 0}
 					temp.bottomRows(num_point_constraints).rowwise() - temp.row(0);
@@ -169,7 +169,7 @@ class ConstrainedMiniballSolver {
 			// No boundary points, no translation.
 			p0 = RealVector<SolutionExactType>::Zero(m_points.rows());
 		} else {
-			p0 = m_points(Eigen::all, m_boundary_points[0])
+			p0 = m_points(Eigen::indexing::all, m_boundary_points[0])
 			         .template cast<SolutionExactType>();  // from SolverExactType
 		}
 

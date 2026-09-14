@@ -11,7 +11,7 @@ auto main(int argc, char* argv[]) -> int {
 		{1.0, 2.0, 3.0,  2.0},
 		{4.0, 3.0, 1.0, -2.0},
 	};
-	const auto [A, b] = equidistant_subspace(X(Eigen::all, std::vector<int>{1, 2, 3}));
+	const auto [A, b] = equidistant_subspace(X(Eigen::indexing::all, std::vector<int>{1, 2, 3}));
 	const Eigen::VectorXd correct_centre{
 		{-0.5, 0.5}
 	};
