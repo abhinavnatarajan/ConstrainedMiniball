@@ -37,8 +37,8 @@
 
 #include <Eigen/Dense>
 
-#include <CGAL/Quotient.h>
 #include <CGAL/Mpzf.h>
+#include <CGAL/Quotient.h>
 
 #include <cmath>
 #include <iomanip>
@@ -60,7 +60,7 @@ auto approx_equal(const T& a, const T& b, const T& rel_tol, const T& abs_tol) ->
 	}
 }
 
-template <SolutionPrecision S, class T>
+template <SolutionPrecision S, ComputationPrecision C = ComputationPrecision::EXACT, class T>
 void run_test(
 	const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>& X,
 	const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>& A,
@@ -75,12 +75,12 @@ void run_test(
 	// where input_t is one of double, CGAL::Mpzf
 	// soln_t is one of double, CGAL::Quotient<CGAL::Mpzf>
 	using common_t = std::conditional_t<S == SolutionPrecision::DOUBLE, input_t, soln_t>;
-	cmb::utility::TypeConverter<soln_t, common_t> soln_to_common;
+	cmb::utility::TypeConverter<soln_t, common_t>  soln_to_common;
 	cmb::utility::TypeConverter<input_t, common_t> input_to_common;
 	using std::cerr, std::endl;
 
 	cerr << std::setprecision(std::numeric_limits<double>::max_digits10);
-	auto [centre, sqRadius, success] = constrained_miniball<S>(X, A, b);
+	auto [centre, sqRadius, success] = constrained_miniball<S, C>(X, A, b);
 
 	cerr << "Solution found : " << (success ? "true" : "false") << endl;
 
@@ -125,12 +125,33 @@ void start_test(
 	if (argc > 1) {
 		if (std::string_view(argv[1]) == "EXACT") {
 			cerr << "Running test with exact arithmetic" << endl;
-			run_test<SolutionPrecision::EXACT>(X, A, b, correct_centre, correct_sqRadius);
+			run_test<SolutionPrecision::EXACT, ComputationPrecision::EXACT>(
+				X,
+				A,
+				b,
+				correct_centre,
+				correct_sqRadius
+			);
 		} else if (std::string_view(argv[1]) == "DOUBLE") {
-			cerr << "Running test with double precision arithmetic" << endl;
-			run_test<SolutionPrecision::DOUBLE>(X, A, b, correct_centre, correct_sqRadius);
+			cerr << "Running test with exact arithmetic converted to double" << endl;
+			run_test<SolutionPrecision::DOUBLE, ComputationPrecision::EXACT>(
+				X,
+				A,
+				b,
+				correct_centre,
+				correct_sqRadius
+			);
+		} else if (std::string_view(argv[1]) == "DOUBLE_WITH_FALLBACK") {
+			cerr << "Running test with double precision arithmetic and exact fallback" << endl;
+			run_test<SolutionPrecision::DOUBLE, ComputationPrecision::DOUBLE_WITH_FALLBACK>(
+				X,
+				A,
+				b,
+				correct_centre,
+				correct_sqRadius
+			);
 		} else {
-			cerr << "Invalid precision specified. Use EXACT or DOUBLE\n";
+			cerr << "Invalid precision specified. Use EXACT, DOUBLE, or DOUBLE_WITH_FALLBACK\n";
 		}
 	} else {
 		cerr << "No precision specified. Use EXACT or DOUBLE" << endl;

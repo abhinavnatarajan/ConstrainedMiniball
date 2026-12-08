@@ -40,8 +40,12 @@
 	#define CMB_HPP
 
 	#include <algorithm>
+	#include <cmath>
+	#include <cstdint>
 	#include <cstdio>
+	#include <numeric>
 	#include <random>
+	#include <ranges>
 	#include <tuple>
 	#include <vector>
 
@@ -57,6 +61,11 @@ using SolutionExactType = CGAL::Quotient<CGAL::Mpzf>;  // exact rational numbers
 enum class SolutionPrecision : std::uint8_t {
 	EXACT,  // exact rational numbers
 	DOUBLE  // C++ doubles
+};
+
+enum class ComputationPrecision : std::uint8_t {
+	EXACT,                // internal CGAL::Mpzf + CGAL exact QP solver
+	DOUBLE_WITH_FALLBACK  // fast IEEE-754 double + Eigen SVD with exact fallback
 };
 
 template <SolutionPrecision S>
@@ -90,29 +99,133 @@ template <class T, class S>
 concept CanMultiply =
 	MatrixExpr<T> && MatrixExpr<S> &&
 	(T::ColsAtCompileTime == S::RowsAtCompileTime || T::ColsAtCompileTime == Eigen::Dynamic ||
-     S::RowsAtCompileTime == Eigen::Dynamic) &&
+	 S::RowsAtCompileTime == Eigen::Dynamic) &&
 	same_as<typename T::Scalar, typename S::Scalar>;
 
 using QuadraticProgram         = CGAL::Quadratic_program<Mpzf>;
 using QuadraticProgramSolution = CGAL::Quadratic_program_solution<Mpzf>;
 
-class ConstrainedMiniballSolver {
-	RealMatrix<Mpzf>        m_A, m_points;  // not changed after construction
-	Index                   m_rank_A_ub, m_dim_points;
-	RealVector<Mpzf>        m_b;
-	RealMatrix<Mpzf>        m_lhs;
-	RealVector<Mpzf>        m_rhs;
-	vector<Index>           m_boundary_points;
-	static constexpr double tol = Eigen::NumTraits<double>::dummy_precision();
+// Solve the equality-constrained minimum-norm problem
+//     min_c ||c||_2^2  subject to  L * c = r
+// in IEEE-754 double precision using row-equilibrated thin JacobiSVD.
+//
+// Returns {c, true} only when all numerical certificates pass:
+//   1. No non-zero singular value falls inside the rank-ambiguity / ill-conditioning
+//      band (s_max * zero_sv_ratio, s_max * min_kept_sv_ratio], which corresponds to
+//      condition numbers above 1e7 or ambiguous numerical rank.
+//   2. The row-equilibrated residual ||L_scaled * c - r_scaled||_2 satisfies the
+//      relative tolerance check, confirming that the equality constraints are consistent.
+//   3. All entries of c are finite.
+// If any certificate fails, returns {Zero, false} so the caller falls back to exact arithmetic.
+inline auto solve_min_norm_double(const MatrixXd& L, const VectorXd& r) -> tuple<VectorXd, bool> {
+	constexpr double zero_sv_ratio     = 1e-13;
+	constexpr double min_kept_sv_ratio = 1e-7;
+	constexpr double residual_rel_tol  = 1e-10;
+	constexpr double residual_abs_pad  = 1e-15;
 
-	// Add a constraint to the helper corresponding to
-	// requiring that the bounding ball pass through the point p.
-	void add_point(Index& i) {
+	const Index num_rows = L.rows();
+	const Index num_cols = L.cols();
+	VectorXd    zero_sol = VectorXd::Zero(num_cols);
+
+	// Row-equilibrate L * c = r by dividing each nonzero row by its Euclidean norm.
+	// Scaling rows by nonzero constants leaves both the feasible affine subspace
+	// {c : L * c = r} and the minimum-norm solution argmin ||c||_2^2 unchanged, while
+	// preventing artificial ill-conditioning when constraint rows have differing magnitudes.
+	MatrixXd L_scaled(num_rows, num_cols);
+	VectorXd r_scaled(num_rows);
+	for (Index i = 0; i < num_rows; ++i) {
+		const double row_norm = L.row(i).norm();
+		if (!std::isfinite(row_norm) || !std::isfinite(r(i))) {
+			return {zero_sol, false};
+		}
+		if (row_norm == 0.0) {
+			if (r(i) != 0.0) {
+				// Constraint 0 * c = nonzero is inconsistent.
+				return {zero_sol, false};
+			}
+			L_scaled.row(i).setZero();
+			r_scaled(i) = 0.0;
+		} else {
+			L_scaled.row(i) = L.row(i) / row_norm;
+			r_scaled(i)     = r(i) / row_norm;
+		}
+	}
+
+	const Eigen::JacobiSVD<MatrixXd, Eigen::ComputeThinU | Eigen::ComputeThinV> svd(L_scaled);
+	const auto& sv = svd.singularValues();
+	if (sv.size() == 0 || sv(0) == 0.0) {
+		// L_scaled is identically zero; the system is feasible iff r_scaled is zero.
+		if (r_scaled.squaredNorm() > 0.0) {
+			return {zero_sol, false};
+		}
+		return {zero_sol, true};
+	}
+
+	const double s_max = sv(0);
+	if (!std::isfinite(s_max)) {
+		return {zero_sol, false};
+	}
+	const double zero_cutoff = s_max * zero_sv_ratio;
+	const double cond_cutoff = s_max * min_kept_sv_ratio;
+
+	Index kept_rank = 0;
+	for (Index i = 0; i < sv.size(); ++i) {
+		const double s_i = sv(i);
+		if (!std::isfinite(s_i)) {
+			return {zero_sol, false};
+		}
+		if (s_i > cond_cutoff) {
+			++kept_rank;
+		} else if (s_i > zero_cutoff) {
+			// Singular value lies in the grey zone between numerical zero and a
+			// well-conditioned pivot; rank or conditioning cannot be certified in double.
+			return {zero_sol, false};
+		}
+	}
+
+	if (kept_rank == 0) {
+		return {zero_sol, false};
+	}
+
+	const VectorXd u_t_r = svd.matrixU().leftCols(kept_rank).transpose() * r_scaled;
+	const VectorXd c =
+		svd.matrixV().leftCols(kept_rank) * (u_t_r.array() / sv.head(kept_rank).array()).matrix();
+	if (!c.allFinite()) {
+		return {zero_sol, false};
+	}
+
+	const double res_norm = (L_scaled * c - r_scaled).norm();
+	const double scale    = L_scaled.norm() * c.norm() + r_scaled.norm() + residual_abs_pad;
+	if (!std::isfinite(res_norm) || res_norm > residual_rel_tol * scale) {
+		return {zero_sol, false};
+	}
+	return {c, true};
+}
+
+template <class Real_t>
+	requires(same_as<Real_t, Mpzf> || same_as<Real_t, double>)
+class ConstrainedMiniballSolver {
+	static constexpr bool is_exact = same_as<Real_t, Mpzf>;
+	using SolveValue_t             = std::conditional_t<is_exact, SolutionExactType, double>;
+
+	RealMatrix<Real_t> m_A, m_points;  // not changed after construction
+	Index              m_rank_A_ub, m_dim_points;
+	RealVector<Real_t> m_b;
+	RealMatrix<Real_t> m_lhs;
+	RealVector<Real_t> m_rhs;
+	vector<Index>      m_boundary_points;
+
+	static constexpr double welzl_ambig_tol = 1e-9;
+	static constexpr double post_res_tol    = 1e-10;
+	static constexpr double post_enc_tol    = 1e-9;
+	static constexpr double post_abs_pad    = 1e-15;
+
+	// Add a constraint requiring the bounding ball to pass through point i.
+	void add_point(Index i) {
 		m_boundary_points.push_back(i);
 	}
 
-	// Remove the last point constraint that has been added to the system.
-	// If there is only one point so far, just set it to 0.
+	// Remove the most recently added boundary point constraint.
 	void remove_last_point() {
 		m_boundary_points.pop_back();
 	}
@@ -121,7 +234,8 @@ class ConstrainedMiniballSolver {
 	// With high probability this function returns the actual subspace rank.
 	[[nodiscard]]
 	auto subspace_rank_lb() const -> Index {
-		// The static_cast below is safe because boundary_points never exceeds the number of points.
+		// The static_cast below is safe because m_boundary_points never exceeds the number of
+		// points.
 		return std::max(
 			static_cast<Index>(0),
 			m_dim_points - m_rank_A_ub -
@@ -129,19 +243,25 @@ class ConstrainedMiniballSolver {
 		);
 	}
 
+	// Build the linear constraint system m_lhs * c = m_rhs in coordinates translated by
+	// p0 = m_points.col(m_boundary_points[0]) (when at least one boundary point is present).
+	// Translating by p0 reduces the point-equidistance equations to
+	//     (x_i - p0)^T * c = 0.5 * ||x_i - p0||_2^2,
+	// avoiding squared-norm cancellation when the point cloud lies far from the origin.
 	void setup_equations() {
-		Index num_linear_constraints = m_A.rows();
-		Index num_point_constraints =
+		const Index num_linear_constraints = m_A.rows();
+		const Index num_point_constraints =
 			max(static_cast<Index>(m_boundary_points.size()) - 1, static_cast<Index>(0));
-		Index total_num_constraints = num_linear_constraints + num_point_constraints;
+		const Index total_num_constraints = num_linear_constraints + num_point_constraints;
 		assert(total_num_constraints > 0 && "Need at least one constraint");
 		m_lhs.conservativeResize(total_num_constraints, m_dim_points);
 		m_rhs.conservativeResize(total_num_constraints, Eigen::NoChange);
 		m_lhs.topRows(m_A.rows()) = m_A;
-		if (m_boundary_points.size() == 0) {
+		if (m_boundary_points.empty()) {
 			m_rhs = m_b;
 		} else {
-			m_rhs.topRows(m_A.rows()) = m_b - m_A * m_points(Eigen::indexing::all, m_boundary_points[0]);
+			m_rhs.topRows(m_A.rows()) =
+				m_b - m_A * m_points(Eigen::indexing::all, m_boundary_points[0]);
 			if (num_point_constraints > 0) {
 				// temp = X^T
 				auto&& temp = m_points(Eigen::indexing::all, m_boundary_points).transpose();
@@ -150,7 +270,8 @@ class ConstrainedMiniballSolver {
 					temp.bottomRows(num_point_constraints).rowwise() - temp.row(0);
 				m_rhs.bottomRows(num_point_constraints) =
 					// [ 1/2 * |x_i - x_0|^2 ]_{i > 0}
-					Mpzf(0.5) * m_lhs.bottomRows(num_point_constraints).rowwise().squaredNorm();
+					static_cast<Real_t>(0.5) *
+					m_lhs.bottomRows(num_point_constraints).rowwise().squaredNorm();
 			}
 		}
 	}
@@ -160,61 +281,150 @@ class ConstrainedMiniballSolver {
 	// We do not assume that the equidistance subspace of the boundary points
 	// and the affine space defined by Ax = b are linearly independent, or even that A has full
 	// rank.
-	auto solve_intermediate() -> tuple<RealVector<SolutionExactType>, SolutionExactType, bool> {
-		// We translate the entire system by x_0,
-		// where x_0 is the first boundary point,
-		// to simplify the equations.
+	auto solve_intermediate() -> tuple<RealVector<SolveValue_t>, SolveValue_t, bool> {
+		if constexpr (is_exact) {
+			return solve_intermediate_exact();
+		} else {
+			return solve_intermediate_double();
+		}
+	}
+
+	auto solve_intermediate_exact() -> tuple<RealVector<SolutionExactType>, SolutionExactType, bool>
+		requires is_exact
+	{
+		// Translate the entire system by p0 (the first boundary point) to simplify the equations.
 		RealVector<SolutionExactType> p0(m_points.rows());
-		if (m_boundary_points.size() == 0) {
+		if (m_boundary_points.empty()) {
 			// No boundary points, no translation.
 			p0 = RealVector<SolutionExactType>::Zero(m_points.rows());
 		} else {
 			p0 = m_points(Eigen::indexing::all, m_boundary_points[0])
-			         .template cast<SolutionExactType>();  // from SolverExactType
+			         .template cast<SolutionExactType>();
 		}
 
 		if (m_A.rows() == 0 && m_boundary_points.size() <= 1) {
-			// Only one point and no linear constraints;
-			// return circle of radius 0 at the point.
+			// At most one boundary point and no linear constraints:
+			// return sphere of radius 0 at p0.
 			return tuple{p0, static_cast<SolutionExactType>(0.0), true};
-		} else {
-			setup_equations();
-			QuadraticProgram qp(CGAL::EQUAL, false, Mpzf(0), false, Mpzf(0));
-			// WARNING: COUNTER MIGHT OVERFLOW
-			for (int i = 0; i < m_lhs.rows(); i++) {
-				qp.set_b(i, m_rhs(i));
-				// WARNING: COUNTER MIGHT OVERFLOW
-				for (int j = 0; j < m_lhs.cols(); j++) {
-					// intentional transpose
-					// see CGAL API
-					// https://doc.cgal.org/latest/QP_solver/classCGAL_1_1Quadratic__program.html
-					qp.set_a(j, i, m_lhs(i, j));
-				}
-			}
+		}
+		setup_equations();
+		QuadraticProgram qp(CGAL::EQUAL, false, Mpzf(0), false, Mpzf(0));
+		// WARNING: COUNTER MIGHT OVERFLOW
+		for (int i = 0; i < m_lhs.rows(); i++) {
+			qp.set_b(i, m_rhs(i));
 			// WARNING: COUNTER MIGHT OVERFLOW
 			for (int j = 0; j < m_lhs.cols(); j++) {
-				qp.set_d(j, j, 2);
+				// Intentional transpose; see CGAL Quadratic_program API:
+				// https://doc.cgal.org/latest/QP_solver/classCGAL_1_1Quadratic__program.html
+				qp.set_a(j, i, m_lhs(i, j));
 			}
-			QuadraticProgramSolution soln = CGAL::solve_quadratic_program(qp, Mpzf());
-			bool success = soln.solves_quadratic_program(qp) && !soln.is_infeasible();
-			assert(success && "QP solver failed");
-			SolutionExactType sqRadius = 0.0;
-			if (m_boundary_points.size() > 0) {
-				sqRadius = soln.objective_value();
-			}
-			RealVector<SolutionExactType> c(m_points.rows());
-			for (auto [i, j] = tuple{soln.variable_values_begin(), c.begin()};
-			     i != soln.variable_values_end();
-			     i++, j++) {
-				*j = *i;
-			}
-			return tuple{(c + p0).eval(), sqRadius, success};
 		}
+		// WARNING: COUNTER MIGHT OVERFLOW
+		for (int j = 0; j < m_lhs.cols(); j++) {
+			qp.set_d(j, j, 2);
+		}
+		QuadraticProgramSolution soln = CGAL::solve_quadratic_program(qp, Mpzf());
+		const bool success            = soln.solves_quadratic_program(qp) && !soln.is_infeasible();
+		assert(success && "QP solver failed");
+		SolutionExactType sqRadius = 0.0;
+		if (!m_boundary_points.empty()) {
+			sqRadius = soln.objective_value();
+		}
+		RealVector<SolutionExactType> c(m_points.rows());
+		for (auto [i, j] = tuple{soln.variable_values_begin(), c.begin()};
+		     i != soln.variable_values_end();
+		     i++, j++) {
+			*j = *i;
+		}
+		return tuple{(c + p0).eval(), sqRadius, success};
+	}
+
+	auto solve_intermediate_double() -> tuple<VectorXd, double, bool>
+		requires(!is_exact)
+	{
+		// Empty boundary set during Welzl base case:
+		if (m_boundary_points.empty()) {
+			if (m_points.cols() == 0) {
+				// Empty point set: return minimum-norm point on Ax = b (or origin if
+				// unconstrained).
+				if (m_A.rows() == 0) {
+					return tuple{VectorXd::Zero(m_dim_points), 0.0, true};
+				}
+				auto [centre, ok] = solve_min_norm_double(m_A, m_b);
+				return tuple{std::move(centre), 0.0, ok};
+			}
+			// Return negative sqRadius sentinel (-1.0) so the first candidate point in
+			// solve_iterative is added to m_boundary_points unambiguously rather than
+			// triggering the near-boundary ambiguity check when the first point is the origin.
+			return tuple{VectorXd::Zero(m_dim_points), -1.0, true};
+		}
+
+		const VectorXd p0 = m_points.col(m_boundary_points[0]);
+		if (m_A.rows() == 0) {
+			if (m_boundary_points.size() == 1) {
+				return tuple{p0, 0.0, p0.allFinite()};
+			}
+			if (m_boundary_points.size() == 2) {
+				// Closed-form fast path for an unconstrained two-point support.
+				const VectorXd diff    = m_points.col(m_boundary_points[1]) - p0;
+				const double   sq_norm = diff.squaredNorm();
+				if (!std::isfinite(sq_norm)) {
+					return tuple{p0, 0.0, false};
+				}
+				const VectorXd centre    = p0 + 0.5 * diff;
+				const double   sq_radius = 0.25 * sq_norm;
+				if (!centre.allFinite() || !std::isfinite(sq_radius)) {
+					return tuple{p0, 0.0, false};
+				}
+				return tuple{centre, sq_radius, true};
+			}
+		}
+
+		setup_equations();
+		auto [c, ok] = solve_min_norm_double(m_lhs, m_rhs);
+		if (!ok) {
+			return tuple{p0, 0.0, false};
+		}
+		const VectorXd centre    = c + p0;
+		const double   sq_radius = c.squaredNorm();
+		if (!centre.allFinite() || !std::isfinite(sq_radius)) {
+			return tuple{p0, 0.0, false};
+		}
+		return tuple{centre, sq_radius, true};
+	}
+
+	// Verify after solve_iterative completes in double precision that the centre satisfies
+	// Ax = b within post_res_tol and that every input point lies inside the returned ball.
+	[[nodiscard]]
+	auto verify_double_solution(const VectorXd& centre, const double sq_radius) const -> bool
+		requires(!is_exact)
+	{
+		if (!centre.allFinite() || !std::isfinite(sq_radius) || sq_radius < 0.0) {
+			return false;
+		}
+		if (m_A.rows() > 0) {
+			const double res_norm = (m_A * centre - m_b).norm();
+			const double scale    = m_A.norm() * centre.norm() + m_b.norm() + post_abs_pad;
+			if (!std::isfinite(res_norm) || res_norm > post_res_tol * scale) {
+				return false;
+			}
+		}
+		const double radius_limit = sq_radius * (1.0 + post_enc_tol) + post_abs_pad;
+		for (Index col = 0; col < m_points.cols(); ++col) {
+			const double d2 = (m_points.col(col) - centre).squaredNorm();
+			if (!std::isfinite(d2) || d2 > radius_limit) {
+				return false;
+			}
+		}
+		return true;
 	}
 
   public:
-	// Initialise the helper with the affine constraint Ax = b.
-	template <RealMatrixExpr<Mpzf> points_t, RealMatrixExpr<Mpzf> A_t, RealVectorExpr<Mpzf> b_t>
+	// Initialise the solver with points and the affine constraint Ax = b.
+	template <
+		RealMatrixExpr<Real_t> points_t,
+		RealMatrixExpr<Real_t> A_t,
+		RealVectorExpr<Real_t> b_t>
 	ConstrainedMiniballSolver(const points_t& points, const A_t& A, const b_t& b) :
 		m_points(points.eval()),
 		m_A(A.eval()),
@@ -226,61 +436,65 @@ class ConstrainedMiniballSolver {
 		m_dim_points = points.rows();
 	}
 
-	// Compute the ball of minimum radius that bounds the points in X_idx
-	// and contains the points of m_boundary_points on its boundary, while respecting
-	// the affine constraints present in helper.
-	auto solve(vector<Index>& X_idx)
-		-> tuple<RealVector<SolutionExactType>, SolutionExactType, bool> {
-		if (X_idx.size() == 0 || subspace_rank_lb() == 0) {
-			// If there are no points to bound or if the constraints are likely to
-			// determine a unique point, then compute the point of minimum norm
-			// that satisfies the constraints.
+	// Recursive Welzl solver (exact mode reference implementation).
+	auto solve(vector<Index>& X_idx) -> tuple<RealVector<SolveValue_t>, SolveValue_t, bool>
+		requires is_exact
+	{
+		if (X_idx.empty() || subspace_rank_lb() == 0) {
 			return solve_intermediate();
 		}
-		// Find the constrained miniball of all except the last point.
-		Index i = X_idx.back();
+		const Index i = X_idx.back();
 		X_idx.pop_back();
 		auto&& [centre, sqRadius, success] = solve(X_idx);
-		auto sqDistance =
-			(m_points.col(i).template cast<SolutionExactType>() - centre).squaredNorm();
+		auto sqDistance = (m_points.col(i).template cast<SolveValue_t>() - centre).squaredNorm();
 		if (sqDistance > sqRadius) {
-			// If the last point does not lie in the computed bounding ball,
-			// add it to the list of points that will lie on the boundary of the
-			// eventual ball. This determines a new constraint.
 			add_point(i);
-			// compute a bounding ball with the new constraint
 			std::tie(centre, sqRadius, success) = solve(X_idx);
-			// Undo the addition of the last point.
-			// This matters in nested calls to this function
-			// because we assume that the function does not mutate its arguments or self.
 			remove_last_point();
 		}
 		X_idx.push_back(i);
 		return tuple{centre, sqRadius, success};
 	}
 
-	// Non-recursive version of the solve function.
-	// This is slightly faster, but less readable than "solve".
-	// Please see "solve" for how this actually works.
+	// Non-recursive (iterative) Welzl solver.
+	// Unrolls Welzl's recursion onto explicit vectors to avoid call-stack growth.
+	// In double precision, aborts and returns success = false if any intermediate solve fails,
+	// if a candidate point falls inside the near-boundary ambiguity band around the current
+	// sphere, if floating-point cycling is detected, or if post-solve verification fails.
 	auto solve_iterative(vector<Index>& X_idx)
-		-> tuple<RealVector<SolutionExactType>, SolutionExactType, bool> {
-		SolutionExactType             sqRadius, sqDistance;
-		RealVector<SolutionExactType> centre;
-		bool                          success = false;
-		vector<Index>                 i_vec;
-		vector<char>                  instructions_stack;
+		-> tuple<RealVector<SolveValue_t>, SolveValue_t, bool> {
+		SolveValue_t             sqRadius = 0.0;
+		SolveValue_t             sqDistance;
+		RealVector<SolveValue_t> centre;
+		bool                     success = false;
+		vector<Index>            i_vec;
+		vector<char>             instructions_stack;
 		i_vec.reserve(X_idx.size() + 1);
 		instructions_stack.reserve(X_idx.size() + 1);
 
+		const size_t max_iterations =
+			std::max<size_t>(4096, 256 * static_cast<size_t>(m_points.cols() + 1));
+		size_t iterations = 0;
+
 		instructions_stack.push_back(0);
 		while (!instructions_stack.empty()) {
-			auto instruction = instructions_stack.back();
+			if constexpr (!is_exact) {
+				if (++iterations > max_iterations) {
+					return tuple{centre, sqRadius, false};
+				}
+			}
+			const auto instruction = instructions_stack.back();
 			instructions_stack.pop_back();
 
 			switch (instruction) {
 				case 0 : {
 					if (X_idx.empty() || subspace_rank_lb() == 0) {
 						std::tie(centre, sqRadius, success) = solve_intermediate();
+						if constexpr (!is_exact) {
+							if (!success) {
+								return tuple{centre, sqRadius, false};
+							}
+						}
 						break;
 					}
 					i_vec.push_back(X_idx.back());
@@ -290,10 +504,37 @@ class ConstrainedMiniballSolver {
 					break;
 				}
 				case 1 : {
-					sqDistance =
-						(m_points.col(i_vec.back()).template cast<SolutionExactType>() - centre)
-							.squaredNorm();
+					if constexpr (!is_exact) {
+						if (sqRadius < 0.0) {
+							// Empty-ball sentinel: unconditionally add the first point to the
+							// boundary support.
+							add_point(i_vec.back());
+							instructions_stack.push_back(2);
+							instructions_stack.push_back(0);
+							break;
+						}
+					}
+					sqDistance = (m_points.col(i_vec.back()).template cast<SolveValue_t>() - centre)
+					                 .squaredNorm();
+					if constexpr (!is_exact) {
+						if (!std::isfinite(sqDistance)) {
+							return tuple{centre, sqRadius, false};
+						}
+						const double scale = std::max({sqRadius, sqDistance, 1e-30});
+						if (std::abs(sqDistance - sqRadius) <= welzl_ambig_tol * scale) {
+							// Candidate point lies within the ambiguity band around the current
+							// support sphere; abort so the caller falls back to exact arithmetic.
+							return tuple{centre, sqRadius, false};
+						}
+					}
 					if (sqDistance > sqRadius) {
+						if constexpr (!is_exact) {
+							if (static_cast<Index>(m_boundary_points.size()) >= m_dim_points + 1) {
+								// A valid minimal support in R^d has at most d + 1 boundary points;
+								// exceeding this bound indicates floating-point cycling.
+								return tuple{centre, sqRadius, false};
+							}
+						}
 						add_point(i_vec.back());
 						instructions_stack.push_back(2);
 						instructions_stack.push_back(0);
@@ -314,6 +555,12 @@ class ConstrainedMiniballSolver {
 				}
 				default :
 					break;
+			}
+		}
+
+		if constexpr (!is_exact) {
+			if (!success || !verify_double_solution(centre, sqRadius)) {
+				return tuple{centre, sqRadius, false};
 			}
 		}
 		return tuple{centre, sqRadius, success};
@@ -435,34 +682,57 @@ auto equidistant_subspace(const T& X) -> std::tuple<
 /*
 CONSTRAINED MINIBALL ALGORITHM
 Returns the sphere of minimum radius that bounds all points in X,
-and whose centre lies in a given affine subspace.
+and whose centre lies in a given affine subspace Ax = b.
+
+TEMPLATE PARAMETERS:
+-   S (SolutionPrecision): output scalar precision (EXACT or DOUBLE).
+-   C (ComputationPrecision): internal arithmetic mode.
+      * ComputationPrecision::EXACT (default): runs CGAL::Mpzf + CGAL exact QP.
+      * ComputationPrecision::DOUBLE_WITH_FALLBACK (requires S == SolutionPrecision::DOUBLE):
+        runs iterative Welzl in IEEE-754 double using row-equilibrated Eigen JacobiSVD with
+        deterministic vertex ordering (guaranteeing identical outputs across repeated calls
+        and threads). If any numerical certificate fails (ill-conditioning, rank ambiguity,
+        inconsistent residual, near-boundary Welzl test, cycling, or post-solve enclosure),
+        automatically falls back to exact CGAL::Mpzf + CGAL QP on the original inputs.
 
 INPUTS:
 -   d is the dimension of the ambient space.
--   X is a matrix whose columns are points in R^d.
--   A is a (m x d) matrix with m <= d.
+-   X is a (d x n) matrix whose columns are points in R^d.
+-   A is an (m x d) matrix with m <= d.
 -   b is a vector in R^m such that Ax = b defines an affine subspace of R^d.
-X, A, and b must have the same scalar type Scalar.
+    X, A, and b must have the same scalar type (double or CGAL::Mpzf).
+-   used_exact_fallback (optional): if non-null, set to true when DOUBLE_WITH_FALLBACK
+    triggered exact fallback, and false otherwise.
+-   converter (optional): reusable thread-local TypeConverter<SolutionExactType, double>
+    avoiding repeated GMP mpq_t allocation when exact fallback converts its result to double.
 
 RETURNS:
 std::tuple with the following elements (in order):
--   the centre of the sphere of
-minimum radius bounding every point in X.
+-   the centre of the sphere of minimum radius bounding every point in X.
 -   the squared radius of the bounding sphere.
 -   a boolean flag that is true if the solution is known to be correct.
 */
 template <
-	SolutionPrecision  S,
-	detail::MatrixExpr X_t,
-	detail::MatrixExpr A_t,
-	detail::VectorExpr b_t>
-	requires std::same_as<typename X_t::Scalar, typename A_t::Scalar> &&
-             std::same_as<typename A_t::Scalar, typename b_t::Scalar> &&
-             detail::CanMultiply<A_t, X_t> && detail::CanMultiply<A_t, b_t>
-auto constrained_miniball(const X_t& points, const A_t& A, const b_t& b) -> std::
+	SolutionPrecision    S,
+	ComputationPrecision C = ComputationPrecision::EXACT,
+	detail::MatrixExpr   X_t,
+	detail::MatrixExpr   A_t,
+	detail::VectorExpr   b_t>
+	requires(S == SolutionPrecision::DOUBLE || C == ComputationPrecision::EXACT) &&
+	        std::same_as<typename X_t::Scalar, typename A_t::Scalar> &&
+	        std::same_as<typename A_t::Scalar, typename b_t::Scalar> &&
+	        detail::CanMultiply<A_t, X_t> && detail::CanMultiply<A_t, b_t>
+auto constrained_miniball(
+	const X_t&                                         points,
+	const A_t&                                         A,
+	const b_t&                                         b,
+	bool*                                              used_exact_fallback = nullptr,
+	utility::TypeConverter<SolutionExactType, double>* converter           = nullptr
+) -> std::
 	tuple<detail::RealVector<SolutionType<S>, X_t::RowsAtCompileTime>, SolutionType<S>, bool> {
 	using detail::ConstrainedMiniballSolver;
 	using detail::Index;
+	using detail::MatrixXd;
 	using detail::Mpzf;
 	using detail::VectorXd;
 	using std::tuple;
@@ -472,56 +742,126 @@ auto constrained_miniball(const X_t& points, const A_t& A, const b_t& b) -> std:
 	using Real_t = X_t::Scalar;
 	assert(A.rows() == b.rows() && "A.rows() != b.rows()");
 	assert(A.cols() == points.rows() && "A.cols() != X.rows()");
-	vector<Index> X_idx(points.cols());
-	std::iota(X_idx.begin(), X_idx.end(), 0);
-	// shuffle the points
-	std::shuffle(X_idx.begin(), X_idx.end(), std::random_device());
 
-	// Get the result
-	ConstrainedMiniballSolver solver(
+	if (used_exact_fallback != nullptr) {
+		*used_exact_fallback = false;
+	}
+
+	vector<Index> X_idx(static_cast<size_t>(points.cols()));
+	std::ranges::iota(X_idx, Index{0});
+
+	if constexpr (C == ComputationPrecision::DOUBLE_WITH_FALLBACK) {
+		// Convert input expressions to double only if they are not already double.
+		auto to_double_matrix = [](const auto& expr) -> MatrixXd {
+			if constexpr (std::same_as<Real_t, double>) {
+				return expr.eval();
+			} else {
+				return expr.unaryExpr([](const Real_t& val) -> double {
+					return TypeConverter<Real_t, double>{}(val);
+				});
+			}
+		};
+		auto to_double_vector = [](const auto& expr) -> VectorXd {
+			if constexpr (std::same_as<Real_t, double>) {
+				return expr.eval();
+			} else {
+				return expr.unaryExpr([](const Real_t& val) -> double {
+					return TypeConverter<Real_t, double>{}(val);
+				});
+			}
+		};
+
+		// Deterministic index ordering ensures bitwise-identical results across single-threaded
+		// and multi-threaded callers in double precision.
+		ConstrainedMiniballSolver<double> double_solver(
+			to_double_matrix(points),
+			to_double_matrix(A),
+			to_double_vector(b)
+		);
+		auto [centre_d, sq_radius_d, ok] = double_solver.solve_iterative(X_idx);
+		if (ok) {
+			return tuple{
+				detail::RealVector<double, X_t::RowsAtCompileTime>(std::move(centre_d)),
+				sq_radius_d,
+				true
+			};
+		}
+
+		// At least one numerical certificate failed; fall back to exact arithmetic on the
+		// original inputs and convert the exact result to double.
+		// Resize X_idx back to points.cols() because early abort leaves popped indices in i_vec.
+		if (used_exact_fallback != nullptr) {
+			*used_exact_fallback = true;
+		}
+		X_idx.resize(static_cast<size_t>(points.cols()));
+		std::ranges::iota(X_idx, Index{0});
+	}
+
+	// Exact solver path (either requested via ComputationPrecision::EXACT or triggered by
+	// fallback).
+	std::shuffle(X_idx.begin(), X_idx.end(), std::random_device());
+	ConstrainedMiniballSolver<Mpzf> exact_solver(
 		points.template cast<Mpzf>().eval(),
 		A.template cast<Mpzf>().eval(),
 		b.template cast<Mpzf>().eval()
 	);
 	if constexpr (S == SolutionPrecision::EXACT) {
-		return solver.solve_iterative(X_idx);
+		return exact_solver.solve_iterative(X_idx);
 	} else {
-		TypeConverter<SolutionExactType, double> to_double;
-		auto [centre, sqRadius, success] = solver.solve_iterative(X_idx);
-		VectorXd centre_d(points.rows());
-		for (int i = 0; i < points.rows(); i++) {
-			centre_d[i] = to_double(centre(i));
+		auto convert_solution = [&](TypeConverter<SolutionExactType, double>& to_double)
+			-> tuple<detail::RealVector<double, X_t::RowsAtCompileTime>, double, bool> {
+			auto [centre, sqRadius, success] = exact_solver.solve_iterative(X_idx);
+			detail::RealVector<double, X_t::RowsAtCompileTime> centre_d(points.rows());
+			for (Index i = 0; i < points.rows(); ++i) {
+				centre_d[i] = to_double(centre(i));
+			}
+			const double sqRadius_d = to_double(sqRadius);
+			return tuple{std::move(centre_d), sqRadius_d, success};
+		};
+		if (converter != nullptr) {
+			return convert_solution(*converter);
 		}
-		double sqRadius_d = to_double(sqRadius);
-		return tuple{centre_d, sqRadius_d, success};
+		TypeConverter<SolutionExactType, double> local_converter;
+		return convert_solution(local_converter);
 	}
 }
 
 /* MINIBALL ALGORITHM
 Returns the sphere of minimum radius that bounds all points in X.
 
+TEMPLATE PARAMETERS:
+-   S (SolutionPrecision): output scalar precision (EXACT or DOUBLE).
+-   C (ComputationPrecision): internal arithmetic mode (EXACT or DOUBLE_WITH_FALLBACK).
+    See constrained_miniball for determinism and exact-fallback guarantees.
+
 INPUTS:
 -   d is the dimension of the ambient space.
--   X is a vector of points in R^d.
-We refer to the scalar type of X as Real_t, which must be a standard
-floating-point type.
+-   X is a (d x n) matrix whose columns are points in R^d.
+-   used_exact_fallback (optional): see constrained_miniball.
+-   converter (optional): see constrained_miniball.
 
 RETURNS:
 std::tuple with the following elements (in order):
--   the centre of the sphere of
-minimum radius bounding every point in X.
+-   the centre of the sphere of minimum radius bounding every point in X.
 -   the squared radius of the bounding sphere.
--   a boolean flag that is true if the solution is known to be correct
+-   a boolean flag that is true if the solution is known to be correct.
 */
-template <SolutionPrecision S, detail::MatrixExpr X_t>
-auto miniball(const X_t& X)
-	-> std::tuple<detail::RealVector<SolutionType<S>>, SolutionType<S>, bool> {
+template <
+	SolutionPrecision    S,
+	ComputationPrecision C = ComputationPrecision::EXACT,
+	detail::MatrixExpr   X_t>
+	requires(S == SolutionPrecision::DOUBLE || C == ComputationPrecision::EXACT)
+auto miniball(
+	const X_t&                                         X,
+	bool*                                              used_exact_fallback = nullptr,
+	utility::TypeConverter<SolutionExactType, double>* converter           = nullptr
+) -> std::tuple<detail::RealVector<SolutionType<S>>, SolutionType<S>, bool> {
 	using detail::Matrix;
 	using detail::Vector;
 	using Real_t = X_t::Scalar;
 	using Mat    = Matrix<Real_t, 0, X_t::RowsAtCompileTime>;
 	using Vec    = Vector<Real_t, X_t::RowsAtCompileTime>;
-	return constrained_miniball<S>(X, Mat(0, X.rows()), Vec(0));
+	return constrained_miniball<S, C>(X, Mat(0, X.rows()), Vec(0), used_exact_fallback, converter);
 }
 
 }  // namespace cmb
