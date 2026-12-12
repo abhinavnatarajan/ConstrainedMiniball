@@ -127,6 +127,64 @@ inline auto solve_min_norm_double(const MatrixXd& L, const VectorXd& r) -> tuple
 	const Index num_cols = L.cols();
 	VectorXd    zero_sol = VectorXd::Zero(num_cols);
 
+	if (num_rows == 1) {
+		const double row_norm = L.row(0).norm();
+		const double rhs_raw  = r(0);
+		if (!std::isfinite(row_norm) || !std::isfinite(rhs_raw)) {
+			return {zero_sol, false};
+		}
+		if (row_norm == 0.0) {
+			return {zero_sol, rhs_raw == 0.0};
+		}
+		const auto     u0   = (L.row(0) / row_norm).eval();
+		const double   rhs0 = rhs_raw / row_norm;
+		const VectorXd c    = (rhs0 * u0.transpose()).eval();
+		if (!std::isfinite(rhs0) || !c.allFinite()) {
+			return {zero_sol, false};
+		}
+		const double res_norm = std::abs(u0.dot(c) - rhs0);
+		const double scale    = c.norm() + std::abs(rhs0) + residual_abs_pad;
+		if (!std::isfinite(res_norm) || res_norm > residual_rel_tol * scale) {
+			return {zero_sol, false};
+		}
+		return {c, true};
+	}
+
+	if (num_rows == 2) {
+		const double n0 = L.row(0).norm();
+		const double n1 = L.row(1).norm();
+		const double r0 = r(0);
+		const double r1 = r(1);
+		if (!std::isfinite(n0) || !std::isfinite(n1) || !std::isfinite(r0) || !std::isfinite(r1)) {
+			return {zero_sol, false};
+		}
+		if (n0 > 0.0 && n1 > 0.0) {
+			const auto   u0   = (L.row(0) / n0).eval();
+			const auto   u1   = (L.row(1) / n1).eval();
+			const double rhs0 = r0 / n0;
+			const double rhs1 = r1 / n1;
+			const double g01  = u0.dot(u1);
+			if (std::isfinite(g01) && std::isfinite(rhs0) && std::isfinite(rhs1) &&
+			    (1.0 - std::abs(g01)) >
+			        (min_kept_sv_ratio * min_kept_sv_ratio) * (1.0 + std::abs(g01))) {
+				const double   det  = (1.0 - g01) * (1.0 + g01);
+				const double   lam0 = (rhs0 - g01 * rhs1) / det;
+				const double   lam1 = (rhs1 - g01 * rhs0) / det;
+				const VectorXd c    = (lam0 * u0.transpose() + lam1 * u1.transpose()).eval();
+				if (!c.allFinite()) {
+					return {zero_sol, false};
+				}
+				const double res_norm = std::hypot(u0.dot(c) - rhs0, u1.dot(c) - rhs1);
+				const double scale =
+					std::sqrt(2.0) * c.norm() + std::hypot(rhs0, rhs1) + residual_abs_pad;
+				if (!std::isfinite(res_norm) || res_norm > residual_rel_tol * scale) {
+					return {zero_sol, false};
+				}
+				return {c, true};
+			}
+		}
+	}
+
 	// Row-equilibrate L * c = r by dividing each nonzero row by its Euclidean norm.
 	// Scaling rows by nonzero constants leaves both the feasible affine subspace
 	// {c : L * c = r} and the minimum-norm solution argmin ||c||_2^2 unchanged, while
@@ -308,6 +366,38 @@ class ConstrainedMiniballSolver {
 			return tuple{p0, static_cast<SolutionExactType>(0.0), true};
 		}
 		setup_equations();
+		if (m_lhs.rows() == 1) {
+			const Mpzf denom = m_lhs.row(0).squaredNorm();
+			if (denom != Mpzf(0)) {
+				const SolutionExactType             lam(m_rhs(0), denom);
+				const RealVector<SolutionExactType> c =
+					(m_lhs.row(0).transpose().template cast<SolutionExactType>() * lam).eval();
+				const SolutionExactType sqRadius =
+					m_boundary_points.empty() ? SolutionExactType(0)
+					                          : SolutionExactType(m_rhs(0) * m_rhs(0), denom);
+				return tuple{(c + p0).eval(), sqRadius, true};
+			}
+		} else if (m_lhs.rows() == 2) {
+			const Mpzf g00 = m_lhs.row(0).squaredNorm();
+			const Mpzf g11 = m_lhs.row(1).squaredNorm();
+			const Mpzf g01 = m_lhs.row(0).dot(m_lhs.row(1));
+			const Mpzf det = g00 * g11 - g01 * g01;
+			if (det != Mpzf(0)) {
+				const Mpzf                          num0 = g11 * m_rhs(0) - g01 * m_rhs(1);
+				const Mpzf                          num1 = g00 * m_rhs(1) - g01 * m_rhs(0);
+				const SolutionExactType             lam0(num0, det);
+				const SolutionExactType             lam1(num1, det);
+				const RealVector<SolutionExactType> c =
+					(m_lhs.row(0).transpose().template cast<SolutionExactType>() * lam0 +
+					 m_lhs.row(1).transpose().template cast<SolutionExactType>() * lam1)
+						.eval();
+				const SolutionExactType sqRadius =
+					m_boundary_points.empty()
+				        ? SolutionExactType(0)
+				        : SolutionExactType(num0 * m_rhs(0) + num1 * m_rhs(1), det);
+				return tuple{(c + p0).eval(), sqRadius, true};
+			}
+		}
 		QuadraticProgram qp(CGAL::EQUAL, false, Mpzf(0), false, Mpzf(0));
 		// WARNING: COUNTER MIGHT OVERFLOW
 		for (int i = 0; i < m_lhs.rows(); i++) {
@@ -420,20 +510,20 @@ class ConstrainedMiniballSolver {
 	}
 
   public:
-	// Initialise the solver with points and the affine constraint Ax = b.
-	template <
-		RealMatrixExpr<Real_t> points_t,
-		RealMatrixExpr<Real_t> A_t,
-		RealVectorExpr<Real_t> b_t>
-	ConstrainedMiniballSolver(const points_t& points, const A_t& A, const b_t& b) :
-		m_points(points.eval()),
-		m_A(A.eval()),
-		m_b(b.eval()) {
-		assert(A.cols() == points.rows() && "A.cols() != points.rows()");
-		assert(A.rows() == b.rows() && "A.rows() != b.rows()");
-		m_boundary_points.reserve(static_cast<size_t>(points.rows()) + 1);
-		m_rank_A_ub  = A.rows();
-		m_dim_points = points.rows();
+	// Initialise the solver with pre-evaluated points and affine constraint Ax = b.
+	ConstrainedMiniballSolver(
+		RealMatrix<Real_t> points,
+		RealMatrix<Real_t> A,
+		RealVector<Real_t> b
+	) :
+		m_points(std::move(points)),
+		m_A(std::move(A)),
+		m_b(std::move(b)) {
+		assert(m_A.cols() == m_points.rows() && "A.cols() != points.rows()");
+		assert(m_A.rows() == m_b.rows() && "A.rows() != b.rows()");
+		m_boundary_points.reserve(static_cast<size_t>(m_points.rows()) + 1);
+		m_rank_A_ub  = m_A.rows();
+		m_dim_points = m_points.rows();
 	}
 
 	// Recursive Welzl solver (exact mode reference implementation).
@@ -801,9 +891,9 @@ auto constrained_miniball(
 	// fallback).
 	std::shuffle(X_idx.begin(), X_idx.end(), std::random_device());
 	ConstrainedMiniballSolver<Mpzf> exact_solver(
-		points.template cast<Mpzf>().eval(),
-		A.template cast<Mpzf>().eval(),
-		b.template cast<Mpzf>().eval()
+		points.template cast<Mpzf>(),
+		A.template cast<Mpzf>(),
+		b.template cast<Mpzf>()
 	);
 	if constexpr (S == SolutionPrecision::EXACT) {
 		return exact_solver.solve_iterative(X_idx);
